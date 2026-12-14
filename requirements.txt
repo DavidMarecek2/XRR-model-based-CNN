@@ -1,0 +1,22 @@
+# Core scientific stack (compatible with Python 3.10, TensorFlow 2.15, and refnx)
+numpy>=1.23,<2.0
+scipy>=1.9,<1.14
+matplotlib>=3.6
+tqdm>=4.64
+configobj>=5.0.6
+
+# 2D CNN training and inference (preserves Keras 2 .h5 and SavedModel compatibility)
+tensorflow==2.15.1
+
+# Differential-evolution XRR co-refinement (required for Growth model co-refinement/Co-ref_model.ipynb)
+# Pin <=0.1.60 on Python 3.10 so prebuilt binary wheels install without a C/C++ compiler
+refnx>=0.1.30,<=0.1.60; python_version < "3.11"
+refnx>=0.1.30; python_version >= "3.11"
+
+# Notebook runtime & developer tooling
+jupyterlab>=4.0
+ipykernel>=6.0
+nbclient>=0.8
+nbformat>=5.9
+pytest>=7.4
+ruff>=0.4

@@ -1,129 +1,75 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Created on Fri Feb 12 00:38:24 2021
+"""Generate and visualize a 3D reflectivity surface ``R(q, d)`` across film thicknesses."""
 
-@author: davka
-"""
+from __future__ import annotations
 
-import numpy as np
-from data_handling import make_reflectivity_curves
+import sys
+from pathlib import Path
+
 import matplotlib.pyplot as plt
-
-
-
-
-q_values = np.linspace(0.01, 0.14, 1024)
-#test_data = np.loadtxt('dip.txt')  # in 1/m q =
-q_values = q_values * 1e10 #I don't know why, but taken from orifinal script
-print(q_values)
-
-n_samples = 1
-training_data_output = np.zeros([len(q_values), 1])
-
-for x in range (1,128):
-    
-    grow = x*1e-10
-
-    thickness = np.array([10e-10 + grow, 0, 0])
-    repetitions = n_samples
-    thicknesses = np.tile(thickness, (repetitions, 1))
-#print(thicknesses)
-
-    roughness = np.array([1e-10, 0e-10, 0e-10])
-    repetitions = n_samples
-    roughnesses = np.tile(roughness, (repetitions, 1))
-#print(roughnesses)
-
-    SLD = np.array([20e+14, 0e+14, 0e+14])
-    repetitions = n_samples
-    SLDs = np.tile(SLD, (repetitions, 1))
-#print(SLDs)
-
-    training_reflectivity = make_reflectivity_curves(
-        q_values, thicknesses, roughnesses, SLDs, n_samples)
-
-
-
-    labels = np.append(thickness, roughness)
-    labels = np.append(labels, SLD)
-    
-    training_data_output = np.append(training_data_output, training_reflectivity, axis=1)
-plt.plot(q_values, training_data_output[:,60])
-
-
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
-from mpl_toolkits.mplot3d import Axes3D
 import numpy as np
+from numpy.typing import NDArray
+
+_SRC_DIR = Path(__file__).resolve().parent / "src"
+if not _SRC_DIR.exists():
+    _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if _SRC_DIR.exists() and str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from xrr_cnn.plotting import plot_3d_reflectivity_surface  # noqa: E402
+from xrr_cnn.preprocessing import normalize_reflectivity_log  # noqa: E402
+from xrr_cnn.reflectivity import make_reflectivity_curves  # noqa: E402
 
 
-#plt.show()
+def simulate_thickness_sweep(
+    n_thickness_steps: int = 127,
+    n_q_points: int = 1024,
+    q_min_inv_a: float = 0.01,
+    q_max_inv_a: float = 0.14,
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Simulate normalized log-reflectivity ``R(q, d)`` for a growing single layer on Si."""
+    q_inv_a = np.linspace(q_min_inv_a, q_max_inv_a, n_q_points, dtype=np.float64)
+    q_m_inv = q_inv_a * 1e10
+    thicknesses_angstrom = np.arange(1, n_thickness_steps + 1, dtype=np.float64) + 10.0
 
-#3D PLOT
+    thickness_stack = np.column_stack(
+        [
+            thicknesses_angstrom * 1e-10,
+            np.zeros(n_thickness_steps),
+            np.zeros(n_thickness_steps),
+        ]
+    )
+    roughness_stack = np.column_stack(
+        [
+            np.full(n_thickness_steps, 1e-10),
+            np.zeros(n_thickness_steps),
+            np.zeros(n_thickness_steps),
+        ]
+    )
+    sld_stack = np.column_stack(
+        [
+            np.full(n_thickness_steps, 20e14),
+            np.zeros(n_thickness_steps),
+            np.zeros(n_thickness_steps),
+        ]
+    )
 
-# Create figure and add axis
-fig = plt.figure(figsize=(8,6))
-ax = plt.subplot(111, projection='3d')
-
-# Remove gray panes and axis grid
-ax.xaxis.pane.fill = False
-ax.xaxis.pane.set_edgecolor('white')
-ax.yaxis.pane.fill = False
-ax.yaxis.pane.set_edgecolor('white')
-ax.zaxis.pane.fill = False
-ax.zaxis.pane.set_edgecolor('white')
-ax.grid(False)# Remove z-axis
-#ax.w_zaxis.line.set_lw(0.)
-#ax.set_zticks([])
-
-print(training_data_output.shape)
-
-# Create meshgrid
-X, Y = np.meshgrid(np.linspace(10, 138, 128), np.linspace(0.02, 0.14, 1024))
-
-
-training_data_output = np.log(training_data_output)
-training_data_output = (training_data_output + 20) / 20
-
-
-# Plot surface
-plot = ax.plot_surface(X=X, Y=Y, Z=training_data_output, cmap='YlGnBu_r', vmin=0, vmax=1)
-ax.set_xlabel('Thickness (A)')
-ax.set_ylabel('q (1/nm)')
-ax.set_zlabel('Reflectivity (log)')
-plt.show()
-
-
-
-
-
-
-
-
-
+    refl_qd = make_reflectivity_curves(
+        q_m_inv,
+        thickness_stack,
+        roughness_stack,
+        sld_stack,
+        n_thickness_steps,
+    )
+    refl_norm = normalize_reflectivity_log(refl_qd, log_span=20.0)
+    return thicknesses_angstrom, q_inv_a, refl_norm
 
 
+def main() -> None:
+    thicknesses_a, q_inv_a, refl_norm = simulate_thickness_sweep()
+    plot_3d_reflectivity_surface(thicknesses_a, q_inv_a, refl_norm)
+    plt.show()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,39 @@
+cff-version: 1.2.0
+message: "If you use this software, models, or datasets, please cite the associated publication."
+title: "Faster and lower-dose X-ray reflectivity measurements enabled by physics-informed modeling and artificial intelligence co-refinement"
+type: software
+license: MIT
+repository-code: "https://github.com/DavidMarecek2/XRR-model-based-CNN"
+doi: "10.1107/S1600576722008056"
+authors:
+  - family-names: "Schumi-Mareček"
+    given-names: "David"
+    alias: "David Mareček"
+    orcid: "https://orcid.org/0009-0005-1301-0018"
+  - family-names: "Oberreiter"
+    given-names: "Julian"
+  - family-names: "Nelson"
+    given-names: "Andrew"
+    orcid: "https://orcid.org/0000-0002-4548-3558"
+  - family-names: "Kowarik"
+    given-names: "Stefan"
+    orcid: "https://orcid.org/0000-0001-7661-1949"
+preferred-citation:
+  type: article
+  title: "Faster and lower-dose X-ray reflectivity measurements enabled by physics-informed modeling and artificial intelligence co-refinement"
+  authors:
+    - family-names: "Mareček"
+      given-names: "David"
+    - family-names: "Oberreiter"
+      given-names: "Julian"
+    - family-names: "Nelson"
+      given-names: "Andrew"
+    - family-names: "Kowarik"
+      given-names: "Stefan"
+  journal: "Journal of Applied Crystallography"
+  volume: 55
+  issue: 5
+  start: 1305
+  end: 1313
+  year: 2022
+  doi: "10.1107/S1600576722008056"

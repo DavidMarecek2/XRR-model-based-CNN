@@ -1,0 +1,36 @@
+# Python bytecode & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+src/*.egg-info/
+.Python
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Intermediate generated training arrays & ad-hoc notebook plot exports
+training_data_Drop.npy
+training_Label_Drop.npy
+training_data_Noise.npy
+training_Label_Noise.npy
+or_drop0999.png
+Noise*.svg
+Coverage.svg
+Roughness.svg
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,80 @@
+[build-system]
+requires = ["setuptools>=65.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xrr-model-based-cnn"
+version = "1.0.0"
+description = "Physics-informed kinetic growth modeling, 2D CNN inference, and differential-evolution co-refinement for real-time X-ray reflectivity R(q, t)."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "David Schumi-Mareček" },
+]
+keywords = [
+    "x-ray-reflectivity",
+    "physics-informed-machine-learning",
+    "convolutional-neural-networks",
+    "thin-film-growth",
+    "synchrotron",
+    "surrogate-modeling",
+    "co-refinement",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.23",
+    "scipy>=1.9",
+    "matplotlib>=3.6",
+    "tqdm>=4.64",
+    "configobj>=5.0.6",
+]
+
+[project.optional-dependencies]
+ml = [
+    "numpy>=1.23,<2.0",
+    "scipy>=1.9,<1.14",
+    "tensorflow==2.15.1",
+]
+corefinement = [
+    "refnx>=0.1.30,<=0.1.60; python_version < '3.11'",
+    "refnx>=0.1.30; python_version >= '3.11'",
+]
+notebooks = [
+    "jupyterlab>=4.0",
+    "ipykernel>=6.0",
+    "nbclient>=0.8",
+    "nbformat>=5.9",
+]
+dev = [
+    "pytest>=7.4",
+    "ruff>=0.4",
+]
+
+[project.urls]
+Repository = "https://github.com/DavidMarecek2/XRR-model-based-CNN"
+Publication = "https://doi.org/10.1107/S1600576722008056"
+OpenAccessPMC = "https://pmc.ncbi.nlm.nih.gov/articles/PMC9533750/"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 108
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
