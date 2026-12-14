@@ -1,4 +1,4 @@
-"""Normalization, sparse-sampling dropout, Poisson shot-noise, and experimental dataset loaders."""
+"""Normalization of reflectivities and labels, measurement-degradation models, and data loading."""
 
 from __future__ import annotations
 
@@ -7,22 +7,38 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from scipy.stats import poisson
 
-from xrr_cnn.constants import LOG_NORMALIZATION_SPAN, MAX_EXPOSURE_ANGSTROM
+from xrr_cnn._typing import SeedLike
+from xrr_cnn.constants import LOG_NORMALIZATION_SPAN
+from xrr_cnn.paths import EXPERIMENTAL_DATA_DIR
 
 ScalingPreset = Literal["standard", "noise"]
+
+# Affine label scaling ``normalized = (physical + offset) * scale`` of the published checkpoints.
+# "standard" decodes the baseline and sparse-sampling models; "noise" reproduces Label_Norm.npy
+# and decodes the shot-noise model. Columns follow PARAMETER_NAMES: G1 G2 G3 G4 a b c d g sld.
+_LABEL_SCALING: dict[str, tuple[NDArray[np.float64], NDArray[np.float64]]] = {
+    "standard": (
+        np.array([-0.1, -0.2, -0.2, 0.0, 0.0, 0.5, 0.0, 6.1, 0.0, 0.0]),
+        np.array([1.0, 1.0, 1.0, 0.7, 1.5, 1 / 1.5, 3.0, 1 / 7.0, 20.0, 1 / 1.5e15]),
+    ),
+    "noise": (
+        np.array([-0.1, -0.2, -0.2, 0.0, 0.0, 0.5, 0.0, 7.1, 0.0, 0.0]),
+        np.array([1.0, 1.0, 1.0, 0.55, 1.5, 1 / 1.3, 2.0, 1 / 7.5, 9.0, 1 / 2.0e15]),
+    ),
+}
 
 
 @dataclass(frozen=True)
 class ExperimentalDIPDataset:
-    """Real-time ESRF ID10B DIP (403 K) XRR growth map and manual Parratt32 reference fits."""
+    """Real-time XRR of DIP growth at 403 K (ESRF ID10B) with manual Parratt32 reference fits."""
 
     q_inv_a: NDArray[np.float64]
-    reflectivity_rqt: NDArray[np.float64]
-    reflectivity_norm: NDArray[np.float64]
-    exposure_angstrom: NDArray[np.float64]
+    reflectivity_rqt: NDArray[np.float64]  # linear R, shape (N_t, N_q)
+    reflectivity_norm: NDArray[np.float64]  # log-normalized R, shape (N_t, N_q)
+    exposure_angstrom: NDArray[np.float64]  # nominal exposure of each scan
     ref_exposure_angstrom: NDArray[np.float64]
     ref_thickness_angstrom: NDArray[np.float64]
     ref_roughness_angstrom: NDArray[np.float64]
@@ -30,160 +46,98 @@ class ExperimentalDIPDataset:
 
 
 def normalize_reflectivity_log(
-    reflectivity: NDArray[np.floating],
+    reflectivity: ArrayLike,
     log_span: float = LOG_NORMALIZATION_SPAN,
 ) -> NDArray[np.float64]:
-    """Map linear reflectivity ``R in [exp(-log_span), 1]`` into ``[0, 1]`` via ``(ln R + S) / S``."""
-    r_arr = np.asarray(reflectivity, dtype=np.float64)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        norm = (np.log(np.clip(r_arr, 0.0, 1.0)) + log_span) / log_span
-    return np.where(np.isfinite(norm) & (r_arr > 0.0), norm, 0.0)
+    """Map ``R`` in ``[exp(-S), 1]`` onto ``[0, 1]`` via ``(ln R + S) / S``; zero counts map to 0."""
+    r_arr = np.clip(np.asarray(reflectivity, dtype=np.float64), 0.0, 1.0)
+    with np.errstate(divide="ignore"):
+        normalized = (np.log(r_arr) + log_span) / log_span
+    return np.where(r_arr > 0.0, normalized, 0.0)
 
 
 def denormalize_reflectivity_log(
-    norm_reflectivity: NDArray[np.floating],
+    norm_reflectivity: ArrayLike,
     log_span: float = LOG_NORMALIZATION_SPAN,
 ) -> NDArray[np.float64]:
-    """Invert ``(ln R + S) / S`` back to linear reflectivity ``R``."""
-    norm_arr = np.asarray(norm_reflectivity, dtype=np.float64)
-    return np.exp(norm_arr * log_span - log_span)
+    """Invert :func:`normalize_reflectivity_log`."""
+    return np.exp((np.asarray(norm_reflectivity, dtype=np.float64) - 1.0) * log_span)
 
 
-def normalize_growth_labels(
-    labels: NDArray[np.floating],
-    preset: ScalingPreset = "noise",
-) -> NDArray[np.float64]:
-    """Map physical 10-parameter vectors ``[G1..G4, a, b, c, d, g, sld]`` into ``[0, 1]``."""
-    raw = np.asarray(labels, dtype=np.float64)
-    single = raw.ndim == 1
-    arr = np.atleast_2d(raw).copy()
-
-    out = np.empty_like(arr, dtype=np.float64)
-    out[:, 0] = arr[:, 0] - 0.1
-    out[:, 1] = arr[:, 1] - 0.2
-    out[:, 2] = arr[:, 2] - 0.2
-    out[:, 4] = arr[:, 4] * 1.5
-
-    if preset == "standard":
-        out[:, 3] = arr[:, 3] * 0.7
-        out[:, 5] = (arr[:, 5] + 0.5) / 1.5
-        out[:, 6] = arr[:, 6] * 3.0
-        out[:, 7] = (arr[:, 7] + 6.1) / 7.0
-        out[:, 8] = arr[:, 8] * 20.0
-        out[:, 9] = arr[:, 9] / 1.5e15
-    elif preset == "noise":
-        out[:, 3] = arr[:, 3] * 0.55
-        out[:, 5] = (arr[:, 5] + 0.5) / 1.3
-        out[:, 6] = arr[:, 6] * 2.0
-        out[:, 7] = (arr[:, 7] + 7.1) / 7.5
-        out[:, 8] = arr[:, 8] * 9.0
-        out[:, 9] = arr[:, 9] / 2.0e15
-    else:
-        raise ValueError(f"Unsupported scaling preset: {preset!r}")
-
-    return out[0] if single else out
+def _label_scaling(preset: ScalingPreset) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    try:
+        return _LABEL_SCALING[preset]
+    except KeyError:
+        raise ValueError(f"Unsupported scaling preset: {preset!r}") from None
 
 
-def denormalize_growth_labels(
-    norm_labels: NDArray[np.floating],
-    preset: ScalingPreset = "standard",
-) -> NDArray[np.float64]:
-    """Invert normalized CNN output predictions ``[0, 1]^10`` back to physical growth parameters."""
-    norm = np.asarray(norm_labels, dtype=np.float64)
-    single = norm.ndim == 1
-    arr = np.atleast_2d(norm).copy()
+def normalize_growth_labels(labels: ArrayLike, preset: ScalingPreset) -> NDArray[np.float64]:
+    """Scale physical parameter vectors ``(..., 10)`` to the CNN's ``[0, 1]`` target range."""
+    offset, scale = _label_scaling(preset)
+    return (np.asarray(labels, dtype=np.float64) + offset) * scale
 
-    out = np.empty_like(arr, dtype=np.float64)
-    out[:, 0] = arr[:, 0] + 0.1
-    out[:, 1] = arr[:, 1] + 0.2
-    out[:, 2] = arr[:, 2] + 0.2
-    out[:, 4] = arr[:, 4] / 1.5
 
-    if preset == "standard":
-        out[:, 3] = arr[:, 3] / 0.7
-        out[:, 5] = arr[:, 5] * 1.5 - 0.5
-        out[:, 6] = arr[:, 6] / 3.0
-        out[:, 7] = arr[:, 7] * 7.0 - 6.1
-        out[:, 8] = arr[:, 8] / 20.0
-        out[:, 9] = arr[:, 9] * 1.5e15
-    elif preset == "noise":
-        out[:, 3] = arr[:, 3] / 0.55
-        out[:, 5] = arr[:, 5] * 1.3 - 0.5
-        out[:, 6] = arr[:, 6] / 2.0
-        out[:, 7] = arr[:, 7] * 7.5 - 7.1
-        out[:, 8] = arr[:, 8] / 9.0
-        out[:, 9] = arr[:, 9] * 2.0e15
-    else:
-        raise ValueError(f"Unsupported scaling preset: {preset!r}")
-
-    return out[0] if single else out
+def denormalize_growth_labels(norm_labels: ArrayLike, preset: ScalingPreset) -> NDArray[np.float64]:
+    """Map normalized CNN outputs ``(..., 10)`` back to physical growth parameters."""
+    offset, scale = _label_scaling(preset)
+    return np.asarray(norm_labels, dtype=np.float64) / scale - offset
 
 
 def apply_sparse_dropout(
-    data: NDArray[np.floating],
+    data: ArrayLike,
     dropout_rate: float,
+    *,
     rescale: bool = True,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> NDArray[np.float64]:
-    """Randomly zero out ``dropout_rate`` fraction of reflectivity points to emulate sparse sampling.
+    """Zero a random ``dropout_rate`` fraction of points to emulate sparse ``(q, t)`` sampling.
 
-    When ``rescale=True`` (matching Keras inverted ``Dropout(..., training=True)``),
-    surviving points are scaled by ``1 / (1 - dropout_rate)`` so the first Conv2D layer's
-    activation magnitude stays invariant across sampling densities.
+    With ``rescale=True`` the kept points are scaled by ``1 / (1 - dropout_rate)``, matching the
+    Keras ``Dropout`` layer that the sparse-sampling CNN saw during training.
     """
     if not 0.0 <= dropout_rate < 1.0:
         raise ValueError("dropout_rate must satisfy 0.0 <= dropout_rate < 1.0.")
 
     arr = np.asarray(data, dtype=np.float64)
-    if dropout_rate == 0.0:
-        return arr.copy()
-
-    rng = np.random.default_rng(seed)
-    keep_prob = 1.0 - dropout_rate
-    keep_mask = (rng.random(arr.shape) < keep_prob).astype(np.float64)
-    scale = (1.0 / keep_prob) if rescale else 1.0
-    return arr * keep_mask * scale
+    keep_probability = 1.0 - dropout_rate
+    keep = np.random.default_rng(seed).random(arr.shape) < keep_probability
+    scale = 1.0 / keep_probability if rescale else 1.0
+    return np.where(keep, arr * scale, 0.0)
 
 
 def apply_poisson_noise(
-    reflectivity_linear: NDArray[np.floating],
+    reflectivity_linear: ArrayLike,
     max_counts_cps: float,
+    *,
     log_normalize: bool = True,
     log_span: float = LOG_NORMALIZATION_SPAN,
-    seed: int | None = None,
+    seed: SeedLike = None,
 ) -> NDArray[np.float64]:
-    """Simulate photon shot noise ``Poisson(C * R) / C`` at critical-edge count rate ``C``."""
+    """Photon shot noise ``Poisson(C * R) / C`` for ``C`` counts in the total-reflection region."""
     if max_counts_cps <= 0.0:
         raise ValueError("max_counts_cps must be positive.")
 
-    r_clipped = np.clip(np.asarray(reflectivity_linear, dtype=np.float64), 0.0, 1.0)
+    expected_counts = np.clip(np.asarray(reflectivity_linear, dtype=np.float64), 0.0, 1.0) * max_counts_cps
     rng = np.random.default_rng(seed)
-    noisy_linear = poisson.rvs(mu=r_clipped * max_counts_cps, random_state=rng) / float(max_counts_cps)
-
-    if not log_normalize:
-        return noisy_linear
-    return normalize_reflectivity_log(noisy_linear, log_span=log_span)
+    noisy = poisson.rvs(mu=expected_counts, random_state=rng) / max_counts_cps
+    return normalize_reflectivity_log(noisy, log_span=log_span) if log_normalize else noisy
 
 
-def load_experimental_dip_dataset(data_dir: Path | str) -> ExperimentalDIPDataset:
-    """Load the ESRF ID10B DIP (403 K) ``R(q, t)`` dataset and manual Parratt32 reference fits."""
+def load_experimental_dip_dataset(data_dir: Path | str = EXPERIMENTAL_DATA_DIR) -> ExperimentalDIPDataset:
+    """Load ``Data_DIP_403K.dat`` (row 0: q, rows 1-80: R) and the Parratt32 reference fits."""
     folder = Path(data_dir)
     raw_data = np.asarray(np.load(folder / "Data_DIP_403K.dat", allow_pickle=True), dtype=np.float64)
     raw_labels = np.asarray(np.load(folder / "Labels_DIP_403K.dat", allow_pickle=True), dtype=np.float64)
+    ref_exposure, ref_thickness, ref_roughness, ref_sld = raw_labels
 
-    q_inv_a = raw_data[0, :]
-    rqt = np.clip(raw_data[1:, :], 1e-12, 1.0)
-    rqt_norm = normalize_reflectivity_log(rqt)
-    max_qcm_exposure = float(raw_labels[0, -1]) if raw_labels.size else MAX_EXPOSURE_ANGSTROM
-    exposure = np.linspace(0.0, max_qcm_exposure, rqt.shape[0], dtype=np.float64)
-
+    reflectivity = np.clip(raw_data[1:], 1e-12, 1.0)
     return ExperimentalDIPDataset(
-        q_inv_a=q_inv_a,
-        reflectivity_rqt=rqt,
-        reflectivity_norm=rqt_norm,
-        exposure_angstrom=exposure,
-        ref_exposure_angstrom=raw_labels[0, :],
-        ref_thickness_angstrom=raw_labels[1, :],
-        ref_roughness_angstrom=raw_labels[2, :],
-        ref_sld_1e6_inv_a2=raw_labels[3, :],
+        q_inv_a=raw_data[0],
+        reflectivity_rqt=reflectivity,
+        reflectivity_norm=normalize_reflectivity_log(reflectivity),
+        exposure_angstrom=np.linspace(0.0, ref_exposure[-1], len(reflectivity)),
+        ref_exposure_angstrom=ref_exposure,
+        ref_thickness_angstrom=ref_thickness,
+        ref_roughness_angstrom=ref_roughness,
+        ref_sld_1e6_inv_a2=ref_sld,
     )

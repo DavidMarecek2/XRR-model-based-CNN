@@ -7,8 +7,28 @@ on:
     branches: [main]
 
 jobs:
+  quality:
+    name: Formatting, Lint & Type Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install package & dev tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Check formatting (Ruff)
+        run: ruff format --check .
+      - name: Lint package, scripts & notebooks (Ruff)
+        run: ruff check .
+      - name: Type-check package (mypy)
+        run: mypy
+
   core-physics:
-    name: Lint & Core Physics (${{ matrix.os }}, py${{ matrix.python-version }})
+    name: Physics & Co-Refinement Tests (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -21,17 +41,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - name: Install core package & dev tools
+      - name: Install package with refnx
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[corefinement,dev]"
-      - name: Lint with Ruff
-        run: ruff check src tests reflectivity.py data_handling.py config_loader.py Generator.py
-      - name: Run physics & refnx co-refinement tests
+      - name: Run tests (TensorFlow tests are skipped)
         run: pytest
 
   cnn-inference:
-    name: 2D CNN & Co-Refinement Suite (py3.10 + TensorFlow)
+    name: Full Suite incl. Published CNNs (py3.10 + TensorFlow)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,5 +62,5 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
           python -m pip install --no-deps -e .
-      - name: Run full test suite including pre-trained 2D CNN models
+      - name: Run full test suite
         run: pytest -v

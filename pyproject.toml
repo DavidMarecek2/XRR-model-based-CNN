@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=65.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "xrr-model-based-cnn"
-version = "1.0.0"
+version = "1.1.0"
 description = "Physics-informed kinetic growth modeling, 2D CNN inference, and differential-evolution co-refinement for real-time X-ray reflectivity R(q, t)."
 readme = "README.md"
 license = "MIT"
@@ -30,12 +30,12 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Physics",
+    "Typing :: Typed",
 ]
 dependencies = [
     "numpy>=1.23",
     "scipy>=1.9",
     "matplotlib>=3.6",
-    "tqdm>=4.64",
     "configobj>=5.0.6",
 ]
 
@@ -57,7 +57,8 @@ notebooks = [
 ]
 dev = [
     "pytest>=7.4",
-    "ruff>=0.4",
+    "ruff>=0.6",
+    "mypy>=1.10",
 ]
 
 [project.urls]
@@ -67,6 +68,9 @@ OpenAccessPMC = "https://pmc.ncbi.nlm.nih.gov/articles/PMC9533750/"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+xrr_cnn = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -78,4 +82,17 @@ line-length = 108
 target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B"]
+select = ["E", "W", "F", "I", "UP", "B", "C4", "SIM", "NPY", "PT", "RET"]
+
+[tool.ruff.lint.per-file-ignores]
+# Notebooks make `src/` importable in their first cell, before importing the package
+"*.ipynb" = ["E402"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src"]
+ignore_missing_imports = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true

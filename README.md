@@ -62,20 +62,23 @@ Physics-informed kinetic growth modeling, 2D convolutional neural network (CNN) 
 
 ## Repository Architecture
 
-All original notebooks, scripts, datasets, and pre-trained models from the publication remain in their exact paths, backed by the modular `xrr_cnn` Python library in [`src/xrr_cnn/`](./src/xrr_cnn):
+All original notebooks, scripts, datasets, and pre-trained models from the publication remain in their exact paths. Logic shared between notebooks lives once in the typed `xrr_cnn` package in [`src/xrr_cnn/`](./src/xrr_cnn); the notebooks only orchestrate and visualize, and the original top-level scripts are thin wrappers around the package.
 
 ```text
 XRR-model-based-CNN/
-├── src/xrr_cnn/                    # Modular, typed Python package
-│   ├── constants.py                # Physical constants, DIP/Si/SiO2 optical parameters & bounds
-│   ├── growth_model.py             # Coupled 35-ML Trofimov ODE solver & θ_cr crossover physics
-│   ├── reflectivity.py             # Vectorized Abelès optical transfer-matrix R(q, t) engine
-│   ├── preprocessing.py            # Log/label scaling, inverted sparse dropout & Poisson shot noise
-│   ├── models.py                   # VGG-inspired 2D CNN builder, two-stage fine-tuner & ODE decoder
-│   ├── corefinement.py             # Coupled 80-scan refnx GlobalObjective & differential evolution
-│   ├── metrics.py                  # Log-reflectivity χ² & Parratt32 reference MAE evaluators
-│   └── plotting.py                 # Reusable R(q, t), kinetic scenario, parity & 3D surface plots
-├── tests/                          # Automated unit & end-to-end CNN/refnx integration tests
+├── src/xrr_cnn/                    # Typed Python package (mypy-checked, ships py.typed)
+│   ├── constants.py                # Grids, parameter names & bounds, Si/SiO2 substrate optics
+│   ├── paths.py                    # Locations of datasets and published CNN checkpoints
+│   ├── growth_model.py             # GrowthParameters, Trofimov rate equations, d(t) and σ(t)
+│   ├── reflectivity.py             # Vectorized Abelès transfer-matrix R(q) and R(q, t) simulation
+│   ├── preprocessing.py            # Log/label scaling, sparse dropout, Poisson shot noise, DIP loader
+│   ├── augmentation.py             # Sparse & noisy training batches shared by Steps 2-5
+│   ├── models.py                   # VGG-style 2D CNN, staged training, batched physics-decoded inference
+│   ├── corefinement.py             # refnx global objective coupled to the growth model + DE optimizer
+│   ├── metrics.py                  # Log-χ² and MAE against the manual Parratt32 fits
+│   ├── plotting.py                 # R(q, t) panels, growth scenarios & ensembles, training curves
+│   └── config.py                   # INI config & min-max label scaling of the original scripts
+├── tests/                          # Unit tests (Fresnel limit, augmentation, scaling) & integration tests
 │   ├── test_growth_and_reflectivity.py
 │   └── test_cnn_and_corefinement.py
 ├── conv_models/                    # Published pre-trained 2D CNN checkpoints
@@ -84,14 +87,14 @@ XRR-model-based-CNN/
 │   └── 20220123_Noise_adagrad10/   # CNN fine-tuned across Poisson photon shot-noise regimes
 ├── ExperimentalData/               # Real-time ESRF ID10B DIP (403 K) R(q, t) & Parratt32 fits
 ├── Training data/                  # 50-example demonstration R(q, t) & 10-parameter label subset
-├── Training data generation/       # Step 0 notebook & backward-compatible simulation scripts
+├── Training data generation/       # Step 0 notebook (+ copies of the legacy script wrappers)
 ├── Growth model co-refinement/     # Co-ref_model.ipynb (refnx global differential evolution)
-├── reflectivity.py                 # Backward-compatible transfer-matrix wrapper
-├── data_handling.py                # Backward-compatible curve & label helper module
-├── config_loader.py                # INI configuration singleton loader
-├── Generator.py                    # Standalone 3D R(q, d) thickness-sweep script
+├── reflectivity.py                 # Legacy wrapper → xrr_cnn.reflectivity
+├── data_handling.py                # Legacy wrapper → xrr_cnn.reflectivity / xrr_cnn.config
+├── config_loader.py                # Legacy wrapper → xrr_cnn.config
+├── Generator.py                    # 3D R(q, d) thickness-sweep script
 ├── assets/                         # Original CC BY 4.0 publication figures (Figures 1–4)
-├── pyproject.toml                  # Package build metadata, extras, pytest & ruff config
+├── pyproject.toml                  # Package metadata, extras, pytest, Ruff & mypy configuration
 ├── requirements.txt                # Verified Python 3.10 TensorFlow + refnx dependencies
 ├── environment.yml                 # Conda environment specification
 ├── CITATION.cff                    # Machine-readable citation metadata
@@ -102,15 +105,15 @@ XRR-model-based-CNN/
 
 ## Step-by-Step Notebook Guide (Paper & ESI Workflow)
 
-All 10 notebooks are pre-executed with inline figures and use `xrr_cnn` functions:
+All 10 notebooks are pre-executed with inline figures. Each one is a short narrative on top of the `xrr_cnn` package (no logic is duplicated between notebooks):
 
 | Step | Notebook | Role & Publication Mapping |
 |---|---|---|
 | **Step 0** | [`Training data generation/Data generation for the CNN.ipynb`](<./Training data generation/Data generation for the CNN.ipynb>) | *(Optional)* Samples 10-parameter Trofimov growth trajectories and forward-simulates synthetic $R(q, t)$ surfaces (**Fig. 1**). |
-| **Step 1** | [`Training of the CNN.ipynb`](<./Training of the CNN.ipynb>) | Normalizes `Training data/`, constructs the VGG-inspired 2D CNN (`(80, 109, 1) → 10`), trains, and plots 10-parameter parity grids (**Fig. 1**). |
-| **Step 2** | [`Implementation of sparse sampling.ipynb`](<./Implementation of sparse sampling.ipynb>) | Applies stochastic coordinate dropout across `data_Norm.npy` and exports sparse training batches. |
+| **Step 1** | [`Training of the CNN.ipynb`](<./Training of the CNN.ipynb>) | Normalizes `Training data/`, builds the VGG-inspired 2D CNN (`(80, 109, 1) → 10`, **Fig. 1**) and runs the training loop on the 50-map demo subset (workflow demonstration only). |
+| **Step 2** | [`Implementation of sparse sampling.ipynb`](<./Implementation of sparse sampling.ipynb>) | Applies random $(q, t)$ dropout to the demo maps and saves the sparse training batch (`training_data_Drop.npy`). |
 | **Step 3** | [`Training of the CNN on sparsely sampled data.ipynb`](<./Training of the CNN on sparsely sampled data.ipynb>) | Fine-tunes the baseline CNN on sparse $R(q, t)$ maps via two-stage `Adam → Adagrad` optimization. |
-| **Step 4** | [`Implementation of noise.ipynb`](<./Implementation of noise.ipynb>) | Simulates Poisson photon counting statistics $I \sim \mathrm{Poisson}(C \cdot R)/C$ across incident flux levels. |
+| **Step 4** | [`Implementation of noise.ipynb`](<./Implementation of noise.ipynb>) | Simulates Poisson photon counting $I \sim \mathrm{Poisson}(C \cdot R)/C$ and saves the noisy training batch (`training_data_Noise.npy`). |
 | **Step 5** | [`Training of the CNN on noisy data.ipynb`](<./Training of the CNN on noisy data.ipynb>) | Fine-tunes the baseline CNN on shot-noise-corrupted $R(q, t)$ maps via `Adam → Adagrad`. |
 | **Step 6** | [`CNN prediction.ipynb`](<./CNN prediction.ipynb>) | Evaluates `20211021_exp_adagrad` on experimental ESRF DIP (403 K) data and compares $d(t), \sigma(t), R_{\text{CNN}}(q,t)$ against manual fits (**Figs. 2a–b, 3a–c**). |
 | **Step 7** | [`CNN prediction from sparsely sampled data.ipynb`](<./CNN prediction from sparsely sampled data.ipynb>) | Reconstructs DIP growth from 80% omitted and 200-point (97.7% omitted) experimental subsets (**Figs. 3d–f, 4a–c**). |
@@ -154,36 +157,38 @@ pip install -e ".[corefinement,dev]"
 ## Python Package Quick Start (`xrr_cnn`)
 
 ```python
-from pathlib import Path
 from xrr_cnn import (
-    apply_poisson_noise,
+    BASELINE_CNN_PATH,
     apply_sparse_dropout,
     evaluate_against_manual_fit,
     load_experimental_dip_dataset,
     load_pretrained_cnn,
+    predict_growth_ensemble,
     predict_growth_from_rqt,
 )
 
-# 1. Load ESRF ID10B DIP (403 K) experimental R(q, t) map and manual Parratt32 reference
-dataset = load_experimental_dip_dataset(Path("ExperimentalData"))
+# 1. Experimental ESRF ID10B DIP (403 K) R(q, t) map with the manual Parratt32 reference fits
+dataset = load_experimental_dip_dataset()
 
-# 2. Predict 10 kinetic growth parameters and decode d(t), sigma(t), and R_CNN(q, t)
-cnn = load_pretrained_cnn(Path("conv_models/20211021_exp_adagrad"))
-pred = predict_growth_from_rqt(cnn, dataset.reflectivity_norm, preset="standard", q_inv_a=dataset.q_inv_a)
-metrics = evaluate_against_manual_fit(pred.trajectory, pred.film_sld_1e6_inv_a2, pred.simulated_rqt, dataset)
+# 2. Predict the 10 growth parameters and decode d(t), sigma(t) and R_CNN(q, t)
+cnn = load_pretrained_cnn(BASELINE_CNN_PATH)
+prediction = predict_growth_from_rqt(cnn, dataset.reflectivity_norm)
+metrics = evaluate_against_manual_fit(prediction, dataset)
+print(f"SLD: {prediction.parameters.sld_1e6_inv_a2:.2f} x 1e-6 A^-2")
+print(f"Thickness MAE vs. manual fit: {metrics.thickness_mae_angstrom:.1f} A")
 
-print(f"Final thickness: {pred.trajectory.thickness_angstrom[-1]:.1f} A | MAE: {metrics.thickness_mae_angstrom:.1f} A")
-
-# 3. Sparse-sampling (200 points) or low-dose shot-noise (C = 300 counts) evaluation
-sparse_rqt = apply_sparse_dropout(dataset.reflectivity_norm, dropout_rate=1 - 200 / 8720, seed=42)
-noisy_rqt = apply_poisson_noise(dataset.reflectivity_rqt, max_counts_cps=300.0, seed=42)
+# 3. Uncertainty from 15 random masks keeping only 200 of the 8,720 (q, t) points (one batched call)
+masks = [apply_sparse_dropout(dataset.reflectivity_norm, 1 - 200 / 8720, seed=k) for k in range(15)]
+ensemble = predict_growth_ensemble(cnn, masks)
 ```
 
-### Linting & Automated Test Suite
+### Quality Checks
 
 ```bash
-ruff check src tests reflectivity.py data_handling.py config_loader.py Generator.py
-pytest -v
+ruff format --check .   # formatting (package, scripts, notebooks)
+ruff check .            # linting
+mypy                    # static typing of src/xrr_cnn
+pytest -v               # unit & integration tests
 ```
 
 ---

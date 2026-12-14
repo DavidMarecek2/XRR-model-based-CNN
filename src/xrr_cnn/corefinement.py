@@ -1,178 +1,188 @@
-"""Global physics-informed XRR co-refinement using ``refnx`` and differential evolution."""
+"""Global co-refinement of all ``R(q, t)`` scans with ``refnx`` and differential evolution.
+
+Rather than fitting every scan independently, the film thickness and roughness of each scan are
+slaved to the growth model, so the whole time series is described by the nine kinetic
+parameters plus the film SLD.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import OptimizeResult, differential_evolution
 
-from xrr_cnn.constants import DIP_MONOLAYER_THICKNESS_A, N_MONOLAYERS
-from xrr_cnn.growth_model import GrowthTrajectory, simulate_growth_from_parameters
+from xrr_cnn.constants import (
+    KINETIC_PARAMETER_NAMES,
+    MAX_TIME_AU,
+    N_MONOLAYERS,
+    SYNTHETIC_PARAMETER_BOUNDS,
+    SYNTHETIC_SUBSTRATE,
+    SubstrateConfig,
+)
+from xrr_cnn.growth_model import GrowthParameters, GrowthTrajectory, simulate_growth
 from xrr_cnn.preprocessing import ExperimentalDIPDataset
+
+if TYPE_CHECKING:
+    from refnx.analysis import GlobalObjective, Objective, Parameter, Parameters
+
+# refnx expresses SLDs in 10^-6 Å^-2; the growth parameters use m^-2
+_M_INV2_TO_REFNX_SLD = 1e-14
+
+# Starting point of the published co-refinement (Co-ref_model.ipynb)
+INITIAL_GROWTH_PARAMETERS = GrowthParameters(
+    g1=0.9, g2=0.7, g3=0.85, g4=1.09, a=0.28, b=0.6, c=0.2, d=-5.75, g=0.028, sld=10e14
+)
+
+# Search space: the synthetic training ranges with a wider asymptote ``g`` and film SLD range
+COREFINEMENT_BOUNDS: dict[str, tuple[float, float]] = {
+    **SYNTHETIC_PARAMETER_BOUNDS,
+    "g": (0.002, 0.12),
+    "sld": (5e14, 20e14),
+}
 
 
 @dataclass(frozen=True)
 class CorefinementSetup:
-    """Configured ``refnx`` global objective coupled to the 10-parameter Trofimov growth model."""
+    """``refnx`` objectives of all scans, coupled through the growth-model parameters."""
 
-    global_objective: Any
-    objectives: list[Any]
-    thicks: Any
-    sigmas: Any
-    kinetic_params: dict[str, Any]
-    film_sld_param: Any
+    global_objective: GlobalObjective
+    objectives: list[Objective]
+    thicknesses: Parameters  # film thickness per scan [Å], set from the growth model
+    roughnesses: Parameters  # film roughness per scan [Å], set from the growth model
+    kinetic_params: dict[str, Parameter]
+    film_sld: Parameter  # [10^-6 Å^-2]
     times: NDArray[np.float64]
     n_monolayers: int
-    bounds: list[tuple[float, float]]
+
+    @property
+    def bounds(self) -> list[tuple[float, float]]:
+        """Bounds of the varying parameters, in the order expected by ``global_objective.setp``."""
+        return [
+            (float(p.bounds.lb), float(p.bounds.ub)) for p in self.global_objective.varying_parameters()
+        ]
+
+
+@dataclass(frozen=True)
+class CorefinementResult:
+    """Outcome of :func:`run_differential_evolution_corefinement`."""
+
+    optimize_result: OptimizeResult
+    parameters: GrowthParameters
+    trajectory: GrowthTrajectory
+    simulated_rqt: NDArray[np.float64]
 
 
 def build_dip_corefinement_setup(
     dataset: ExperimentalDIPDataset,
     n_monolayers: int = N_MONOLAYERS,
+    substrate: SubstrateConfig = SYNTHETIC_SUBSTRATE,
+    initial: GrowthParameters = INITIAL_GROWTH_PARAMETERS,
 ) -> CorefinementSetup:
-    """Construct coupled ``refnx`` ``ReflectModel`` objectives over all 80 ``R(q, t)`` scans."""
+    """Create one ``air | film | SiO2 | Si`` model per scan, all sharing the growth parameters."""
     from refnx.analysis import GlobalObjective, Objective, Parameter, Parameters, Transform
     from refnx.dataset import Data1D
     from refnx.reflect import SLD, ReflectModel, Slab
 
-    times = np.linspace(0.0, 16.0, num=dataset.reflectivity_rqt.shape[0], dtype=np.float64)
-    datasets_1d = [
-        Data1D((dataset.q_inv_a, dataset.reflectivity_rqt[idx, :]))
-        for idx in range(dataset.reflectivity_rqt.shape[0])
-    ]
+    times = np.linspace(0.0, MAX_TIME_AU, len(dataset.reflectivity_rqt))
+    start = initial.as_dict()
+    kinetic_params = {
+        name: Parameter(start[name], name=name, vary=True, bounds=COREFINEMENT_BOUNDS[name])
+        for name in KINETIC_PARAMETER_NAMES
+    }
+    thicknesses = Parameters(data=[Parameter(1.0, name=f"thickness t={t:.2f}") for t in times])
+    roughnesses = Parameters(data=[Parameter(1.0, name=f"roughness t={t:.2f}") for t in times])
 
-    g1 = Parameter(0.9, name="G1", vary=True, bounds=(0.5, 1.1))
-    g2 = Parameter(0.7, name="G2", vary=True, bounds=(0.5, 1.1))
-    g3 = Parameter(0.85, name="G3", vary=True, bounds=(0.7, 1.2))
-    g4 = Parameter(1.09, name="G4", vary=True, bounds=(0.9, 1.7))
-    a = Parameter(0.28, name="a", vary=True, bounds=(0.2, 0.6))
-    b = Parameter(0.6, name="b", vary=True, bounds=(0.05, 0.7))
-    c = Parameter(0.2, name="c", vary=True, bounds=(0.11, 0.4))
-    d = Parameter(-5.75, name="d", vary=True, bounds=(-7.0, 0.0))
-    g = Parameter(0.028, name="g", vary=True, bounds=(0.002, 0.12))
+    film_sld = SLD(initial.sld * _M_INV2_TO_REFNX_SLD, name="film")
+    sld_lower, sld_upper = COREFINEMENT_BOUNDS["sld"]
+    film_sld.real.setp(
+        vary=True, bounds=(sld_lower * _M_INV2_TO_REFNX_SLD, sld_upper * _M_INV2_TO_REFNX_SLD)
+    )
+    air = SLD(0.0, name="air")()
+    oxide = SLD(substrate.oxide_sld_m_inv2 * _M_INV2_TO_REFNX_SLD, name="SiO2")(
+        substrate.oxide_thickness_a, substrate.oxide_roughness_a
+    )
+    silicon = SLD(substrate.silicon_sld_m_inv2 * _M_INV2_TO_REFNX_SLD, name="Si")(
+        0.0, substrate.silicon_roughness_a
+    )
 
-    thicks = Parameters()
-    sigmas = Parameters()
-    for t_val in times:
-        thicks.append(Parameter(1.0, name=f"thick - {t_val:.2f}"))
-        sigmas.append(Parameter(1.0, name=f"sigma - {t_val:.2f}"))
-
-    air = SLD(0.0, "Air")()
-    sio2 = SLD(19.0, "SiO2")(10.0, 2.5)
-    si = SLD(20.0, "Si")(0.0, 1.0)
-    film_sld = SLD(10.0, "film")
-    film_sld.real.setp(vary=True, bounds=(5.0, 20.0))
-
-    models = []
-    for thick_p, sigma_p in zip(thicks, sigmas, strict=True):
-        structure = air | Slab(thick_p, film_sld, sigma_p) | sio2 | si
-        model = ReflectModel(structure)
+    log_transform = Transform("logY")
+    objectives = []
+    for scan, thickness, roughness in zip(dataset.reflectivity_rqt, thicknesses, roughnesses, strict=True):
+        model = ReflectModel(air | Slab(thickness, film_sld, roughness) | oxide | silicon)
         model.threads = 1
         model.dq.value = 0.0
-        models.append(model)
-
-    transform = Transform("logY")
-    objectives = [
-        Objective(model, data_1d, use_weights=False, transform=transform)
-        for model, data_1d in zip(models, datasets_1d, strict=True)
-    ]
-    objectives[0].auxiliary_params = Parameters(data=(g1, g2, g3, g4, a, b, c, d, g))
-    global_objective = GlobalObjective(objectives)
-    bounds = [(float(p.bounds.lb), float(p.bounds.ub)) for p in global_objective.varying_parameters()]
+        data = Data1D((dataset.q_inv_a, scan))
+        objectives.append(Objective(model, data, use_weights=False, transform=log_transform))
+    # The kinetic parameters belong to no slab; attaching them lets the global objective vary them
+    objectives[0].auxiliary_params = Parameters(data=list(kinetic_params.values()))
 
     return CorefinementSetup(
-        global_objective=global_objective,
+        global_objective=GlobalObjective(objectives),
         objectives=objectives,
-        thicks=thicks,
-        sigmas=sigmas,
-        kinetic_params={
-            "G1": g1,
-            "G2": g2,
-            "G3": g3,
-            "G4": g4,
-            "a": a,
-            "b": b,
-            "c": c,
-            "d": d,
-            "g": g,
-        },
-        film_sld_param=film_sld.real,
+        thicknesses=thicknesses,
+        roughnesses=roughnesses,
+        kinetic_params=kinetic_params,
+        film_sld=film_sld.real,
         times=times,
         n_monolayers=n_monolayers,
-        bounds=bounds,
     )
 
 
-def make_corefinement_cost_function(setup: CorefinementSetup) -> Any:
-    """Create the negative log-likelihood cost function updating ``d(t)`` and ``sigma(t)``."""
-    kp = setup.kinetic_params
+def current_growth_parameters(setup: CorefinementSetup) -> GrowthParameters:
+    """Growth parameters currently held by the ``refnx`` objective."""
+    kinetics = [float(setup.kinetic_params[name].value) for name in KINETIC_PARAMETER_NAMES]
+    return GrowthParameters.from_vector([*kinetics, float(setup.film_sld.value) / _M_INV2_TO_REFNX_SLD])
 
-    def cost_to_minimise(x_vec: NDArray[np.float64]) -> float:
-        setup.global_objective.setp(x_vec)
-        traj = simulate_growth_from_parameters(
-            g1=float(kp["G1"]),
-            g2=float(kp["G2"]),
-            g3=float(kp["G3"]),
-            g4=float(kp["G4"]),
-            a=float(kp["a"]),
-            b=float(kp["b"]),
-            c=float(kp["c"]),
-            d=float(kp["d"]),
-            g=float(kp["g"]),
-            times=setup.times,
-            n_monolayers=setup.n_monolayers,
-            monolayer_thickness_a=DIP_MONOLAYER_THICKNESS_A,
-        )
-        for thick_p, sigma_p, d_val, s_val in zip(
-            setup.thicks,
-            setup.sigmas,
-            traj.thickness_angstrom,
-            traj.roughness_angstrom,
+
+def simulate_current_growth(setup: CorefinementSetup) -> GrowthTrajectory:
+    """Solve the growth model for the parameters currently held by the ``refnx`` objective."""
+    return simulate_growth(
+        current_growth_parameters(setup), times=setup.times, n_monolayers=setup.n_monolayers
+    )
+
+
+def make_corefinement_cost_function(setup: CorefinementSetup) -> Callable[[NDArray[np.float64]], float]:
+    """Negative log-likelihood of all scans as a function of the varying ``refnx`` parameters."""
+
+    def negative_log_likelihood(values: NDArray[np.float64]) -> float:
+        setup.global_objective.setp(values)
+        trajectory = simulate_current_growth(setup)
+        for thickness, roughness, d, sigma in zip(
+            setup.thicknesses,
+            setup.roughnesses,
+            trajectory.thickness_angstrom,
+            trajectory.roughness_angstrom,
             strict=True,
         ):
-            thick_p.value = float(d_val)
-            sigma_p.value = float(s_val)
+            thickness.value = float(d)
+            roughness.value = float(sigma)
         return float(setup.global_objective.nll())
 
-    return cost_to_minimise
+    return negative_log_likelihood
 
 
 def run_differential_evolution_corefinement(
     setup: CorefinementSetup,
+    *,
     maxiter: int = 1000,
     popsize: int = 15,
     polish: bool = True,
     seed: int = 2,
-) -> tuple[OptimizeResult, GrowthTrajectory, NDArray[np.float64]]:
-    """Optimize the 10-parameter global co-refinement objective via differential evolution."""
-    cost_fn = make_corefinement_cost_function(setup)
-    opt_res = differential_evolution(
-        cost_fn,
-        setup.bounds,
-        maxiter=maxiter,
-        popsize=popsize,
-        polish=polish,
-        seed=seed,
+) -> CorefinementResult:
+    """Minimize the global negative log-likelihood with ``scipy.optimize.differential_evolution``."""
+    cost = make_corefinement_cost_function(setup)
+    optimum = differential_evolution(
+        cost, setup.bounds, maxiter=maxiter, popsize=popsize, polish=polish, seed=seed
     )
-    cost_fn(opt_res.x)
+    cost(optimum.x)  # leave the refnx models at the optimum
 
-    kp = setup.kinetic_params
-    trajectory = simulate_growth_from_parameters(
-        g1=float(kp["G1"]),
-        g2=float(kp["G2"]),
-        g3=float(kp["G3"]),
-        g4=float(kp["G4"]),
-        a=float(kp["a"]),
-        b=float(kp["b"]),
-        c=float(kp["c"]),
-        d=float(kp["d"]),
-        g=float(kp["g"]),
-        times=setup.times,
-        n_monolayers=setup.n_monolayers,
-        monolayer_thickness_a=DIP_MONOLAYER_THICKNESS_A,
+    return CorefinementResult(
+        optimize_result=optimum,
+        parameters=current_growth_parameters(setup),
+        trajectory=simulate_current_growth(setup),
+        simulated_rqt=np.asarray([objective.generative() for objective in setup.objectives]),
     )
-    rqt_fit = np.asarray([obj.generative() for obj in setup.objectives], dtype=np.float64)
-    return opt_res, trajectory, rqt_fit

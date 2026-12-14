@@ -1,58 +1,147 @@
-"""Modified Trofimov kinetic rate-equation model for layer-by-layer thin-film growth."""
+"""Modified Trofimov rate-equation model of layer-by-layer thin-film growth.
+
+Following Woll et al. (Phys. Rev. B 84, 075479, 2011), the coverage ``Theta_n(t)`` of every
+monolayer ``n`` evolves under coupled rate equations. Layer ``n + 1`` starts to nucleate once
+layer ``n`` exceeds its critical coverage ``Theta_{n,cr}``; film thickness and RMS roughness
+follow directly from the coverage profile.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
+from typing import Protocol
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 from scipy import integrate
 
+from xrr_cnn._typing import SeedLike
 from xrr_cnn.constants import (
     DIP_MONOLAYER_THICKNESS_A,
     MAX_TIME_AU,
     N_MONOLAYERS,
+    PARAMETER_NAMES,
     SYNTHETIC_PARAMETER_BOUNDS,
     TIME_STEP_AU,
 )
 
+# Coverage above which the first monolayer counts as closed (keeps log(1 - Theta) finite)
+_FIRST_LAYER_CLOSED = 0.99999999
+_MAX_CRITICAL_COVERAGE = 0.999999
+_ODE_MAX_STEPS = 500
+
+
+@dataclass(frozen=True)
+class GrowthParameters:
+    """The 10 physical labels regressed by the CNN.
+
+    ``g1``-``g4`` are the growth rates of the 1st, 2nd, 3rd and all following monolayers,
+    ``a``-``g`` shape the critical-coverage profile (see :func:`compute_critical_coverages`),
+    and ``sld`` is the film scattering length density in ``m^-2``.
+    """
+
+    g1: float
+    g2: float
+    g3: float
+    g4: float
+    a: float
+    b: float
+    c: float
+    d: float
+    g: float
+    sld: float
+
+    @classmethod
+    def from_vector(cls, values: ArrayLike) -> GrowthParameters:
+        """Create from a length-10 vector ordered as :data:`~xrr_cnn.constants.PARAMETER_NAMES`."""
+        vector = np.asarray(values, dtype=np.float64).ravel()
+        if vector.size != len(PARAMETER_NAMES):
+            raise ValueError(f"Expected {len(PARAMETER_NAMES)} values, got {vector.size}.")
+        return cls(*(float(value) for value in vector))
+
+    def to_vector(self) -> NDArray[np.float64]:
+        """Return the values ordered as :data:`~xrr_cnn.constants.PARAMETER_NAMES`."""
+        return np.array(astuple(self), dtype=np.float64)
+
+    def as_dict(self) -> dict[str, float]:
+        """Map the published parameter names (``"G1"``, ..., ``"sld"``) to their values."""
+        return dict(zip(PARAMETER_NAMES, astuple(self), strict=True))
+
+    @property
+    def growth_rates(self) -> tuple[float, float, float, float]:
+        return (self.g1, self.g2, self.g3, self.g4)
+
+    @property
+    def sld_1e6_inv_a2(self) -> float:
+        """Film SLD in the conventional ``10^-6 Å^-2`` units."""
+        return self.sld / 1e14
+
 
 @dataclass(frozen=True)
 class GrowthTrajectory:
-    """Time-resolved monolayer coverages, film thickness, and interfacial roughness."""
+    """Monolayer coverages over time and the resulting film thickness and RMS roughness."""
 
     times: NDArray[np.float64]
-    monolayer_indices: NDArray[np.float64]
     thetacrit: NDArray[np.float64]
-    coverages: NDArray[np.float64]
+    coverages: NDArray[np.float64]  # shape (n_monolayers, n_times)
     thickness_ml: NDArray[np.float64]
     roughness_ml: NDArray[np.float64]
-    thickness_angstrom: NDArray[np.float64]
-    roughness_angstrom: NDArray[np.float64]
+    monolayer_thickness_a: float = DIP_MONOLAYER_THICKNESS_A
+
+    @property
+    def thickness_angstrom(self) -> NDArray[np.float64]:
+        return self.thickness_ml * self.monolayer_thickness_a
+
+    @property
+    def roughness_angstrom(self) -> NDArray[np.float64]:
+        return self.roughness_ml * self.monolayer_thickness_a
+
+    @property
+    def monolayer_grid(self) -> NDArray[np.float64]:
+        """Monolayer coordinate on which :attr:`thetacrit` is defined."""
+        return monolayer_grid(len(self.thetacrit))
 
 
-def feeding_zone_xi(
-    theta: NDArray[np.float64] | float,
-    theta_crit: NDArray[np.float64] | float,
-) -> NDArray[np.float64]:
-    """Compute the feeding-zone fraction ``Xi_n(Theta_n, Theta_{n,cr})`` above critical coverage."""
-    theta_arr = np.asarray(theta, dtype=np.float64)
-    crit_arr = np.asarray(theta_crit, dtype=np.float64)
-    result = np.zeros(np.broadcast_shapes(theta_arr.shape, crit_arr.shape), dtype=np.float64)
+class GrowthFit(Protocol):
+    """A growth-model description of an ``R(q, t)`` data set (CNN prediction or co-refinement)."""
+
+    @property
+    def parameters(self) -> GrowthParameters: ...
+
+    @property
+    def trajectory(self) -> GrowthTrajectory: ...
+
+    @property
+    def simulated_rqt(self) -> NDArray[np.float64]: ...
+
+
+def default_time_grid() -> NDArray[np.float64]:
+    """Growth times ``0, 0.2, ..., 15.8`` (arb. u.), one per measured ``R(q, t)`` scan."""
+    return np.arange(0.0, MAX_TIME_AU, TIME_STEP_AU, dtype=np.float64)
+
+
+def monolayer_grid(n_monolayers: int = N_MONOLAYERS) -> NDArray[np.float64]:
+    """Monolayer coordinate ``linspace(0, N, N)`` used by the published critical-coverage profile."""
+    return np.linspace(0.0, float(n_monolayers), n_monolayers, dtype=np.float64)
+
+
+def feeding_zone_xi(theta: ArrayLike, theta_crit: ArrayLike) -> NDArray[np.float64]:
+    """Fraction ``Xi_n`` of layer ``n`` that feeds layer ``n + 1`` once ``Theta_n > Theta_{n,cr}``."""
+    theta_arr, crit_arr = np.broadcast_arrays(
+        np.asarray(theta, dtype=np.float64),
+        np.asarray(theta_crit, dtype=np.float64),
+    )
+    xi = np.zeros(theta_arr.shape, dtype=np.float64)
 
     above_crit = theta_arr > crit_arr
     saturated = above_crit & ((theta_arr >= 1.0) | (crit_arr >= 1.0))
     interior = above_crit & (theta_arr > 0.0) & (theta_arr < 1.0) & (crit_arr > 0.0) & (crit_arr < 1.0)
 
-    result[saturated] = 1.0
-    if np.any(interior):
-        expo_theta = np.sqrt(-np.log(1.0 - np.broadcast_to(theta_arr, result.shape)[interior]))
-        expo_crit = np.sqrt(-np.log(1.0 - np.broadcast_to(crit_arr, result.shape)[interior]))
-        diff = expo_theta - expo_crit
-        result[interior] = 1.0 - np.exp(-(diff * diff))
-
-    return result
+    xi[saturated] = 1.0
+    delta = np.sqrt(-np.log1p(-theta_arr[interior])) - np.sqrt(-np.log1p(-crit_arr[interior]))
+    xi[interior] = 1.0 - np.exp(-(delta**2))
+    return xi
 
 
 def compute_critical_coverages(
@@ -63,18 +152,22 @@ def compute_critical_coverages(
     g: float,
     n_monolayers: int = N_MONOLAYERS,
 ) -> NDArray[np.float64]:
-    """Compute critical coverages ``Theta_{n,cr}`` via piecewise ``tanh`` + exponential crossover."""
-    x = np.linspace(0.0, float(n_monolayers), n_monolayers, dtype=np.float64)
-    denom = 0.5 * np.tanh(-0.5 * d) + 0.5
-    z = a * ((0.5 * np.tanh(-0.5 * (x + d)) + 0.5) / denom)
+    """Critical coverages ``Theta_{n,cr}`` as a ``tanh`` profile with an exponential tail.
 
-    last_above_idx = 0
-    for j in range(n_monolayers):
-        if z[j] > c:
-            last_above_idx = j
+    The profile starts at ``a`` and follows a ``tanh`` shifted by ``d``. Once it drops below the
+    crossover value ``c`` it decays as ``(c - g) * exp(-b * x) + g`` towards the asymptote ``g``,
+    where ``x`` is measured from the crossover monolayer.
+    """
+    x = monolayer_grid(n_monolayers)
+    profile = a * (0.5 * np.tanh(-0.5 * (x + d)) + 0.5) / (0.5 * np.tanh(-0.5 * d) + 0.5)
+
+    crossover_idx = 0
+    for idx in range(n_monolayers):
+        if profile[idx] > c:
+            crossover_idx = idx
         else:
-            z[j] = (c - g) * np.exp(-b * x[j - last_above_idx]) + g
-    return np.clip(z, 0.0, 0.999999)
+            profile[idx] = (c - g) * np.exp(-b * x[idx - crossover_idx]) + g
+    return np.clip(profile, 0.0, _MAX_CRITICAL_COVERAGE)
 
 
 def trofimov_ode_rhs(
@@ -83,95 +176,65 @@ def trofimov_ode_rhs(
     thetacrit: NDArray[np.float64],
     growth_rates: Sequence[float],
 ) -> NDArray[np.float64]:
-    """Evaluate coupled Trofimov rate equations ``dTheta_n / dt`` for monolayers ``1..N``."""
-    r1, r2, r3, r_bulk = (
-        float(growth_rates[0]),
-        float(growth_rates[1]),
-        float(growth_rates[2]),
-        float(growth_rates[3]),
-    )
-    n_layers = len(thetacrit)
-    rates = np.zeros(n_layers, dtype=np.float64)
-
+    """Right-hand side ``dTheta_n / dt`` with separate rates for the first three monolayers."""
+    rate_1, rate_2, rate_3, rate_bulk = growth_rates
     xi = feeding_zone_xi(coverages, thetacrit)
+    rates = np.zeros_like(coverages)
 
-    if coverages[0] < 0.99999999:
-        rates[0] = r1 * (1.0 - coverages[0]) + r2 * (coverages[0] - xi[0])
-    rates[1] = r2 * (xi[0] - coverages[1]) + r_bulk * (coverages[1] - xi[1])
-    rates[2] = r3 * (xi[1] - coverages[2]) + r_bulk * (coverages[2] - xi[2])
-    rates[3:] = r_bulk * (xi[2 : n_layers - 1] - xi[3:n_layers])
+    if coverages[0] < _FIRST_LAYER_CLOSED:
+        rates[0] = rate_1 * (1.0 - coverages[0]) + rate_2 * (coverages[0] - xi[0])
+    rates[1] = rate_2 * (xi[0] - coverages[1]) + rate_bulk * (coverages[1] - xi[1])
+    rates[2] = rate_3 * (xi[1] - coverages[2]) + rate_bulk * (coverages[2] - xi[2])
+    rates[3:] = rate_bulk * (xi[2:-1] - xi[3:])
     return rates
 
 
 def solve_growth_ode(
     growth_rates: Sequence[float],
     thetacrit: NDArray[np.float64],
-    times: NDArray[np.float64] | Sequence[float] | None = None,
+    times: ArrayLike | None = None,
     monolayer_thickness_a: float = DIP_MONOLAYER_THICKNESS_A,
-    mxstep: int = 500,
 ) -> GrowthTrajectory:
-    """Integrate the coupled monolayer ODE system to obtain ``d(t)`` and ``sigma(t)``."""
-    if times is None:
-        t_arr = np.arange(0.0, MAX_TIME_AU, TIME_STEP_AU, dtype=np.float64)
-    else:
-        t_arr = np.asarray(times, dtype=np.float64)
+    """Integrate the coupled monolayer equations and derive thickness and roughness."""
+    t = default_time_grid() if times is None else np.asarray(times, dtype=np.float64)
+    initial = np.zeros(len(thetacrit), dtype=np.float64)
+    solution = integrate.odeint(
+        trofimov_ode_rhs,
+        initial,
+        t,
+        args=(thetacrit, tuple(growth_rates)),
+        mxstep=_ODE_MAX_STEPS,
+    )
 
-    n_layers = len(thetacrit)
-    x0 = np.zeros(n_layers, dtype=np.float64)
-    sol = integrate.odeint(trofimov_ode_rhs, x0, t_arr, args=(thetacrit, growth_rates), mxstep=mxstep)
-
-    coverages = sol.T  # shape: (n_layers, n_times)
-    thickness_ml = np.sum(coverages, axis=0)
-
-    layer_numbers = np.arange(1, n_layers, dtype=np.float64)[:, None]
-    layer_deltas = coverages[:-1, :] - coverages[1:, :]
-    variance_ml2 = np.abs(np.sum(layer_deltas * (layer_numbers - thickness_ml[None, :]) ** 2, axis=0))
-    roughness_ml = np.sqrt(variance_ml2)
+    coverages = solution.T
+    thickness_ml = coverages.sum(axis=0)
+    # Roughness = standard deviation of the height distribution P(n) = Theta_n - Theta_{n+1}
+    layer_heights = np.arange(1, len(thetacrit), dtype=np.float64)[:, None]
+    height_variance = np.sum((coverages[:-1] - coverages[1:]) * (layer_heights - thickness_ml) ** 2, axis=0)
 
     return GrowthTrajectory(
-        times=t_arr,
-        monolayer_indices=np.linspace(0.0, float(n_layers), n_layers, dtype=np.float64),
+        times=t,
         thetacrit=np.asarray(thetacrit, dtype=np.float64),
         coverages=coverages,
         thickness_ml=thickness_ml,
-        roughness_ml=roughness_ml,
-        thickness_angstrom=thickness_ml * monolayer_thickness_a,
-        roughness_angstrom=roughness_ml * monolayer_thickness_a,
-    )
-
-
-def simulate_growth_from_parameters(
-    g1: float,
-    g2: float,
-    g3: float,
-    g4: float,
-    a: float,
-    b: float,
-    c: float,
-    d: float,
-    g: float,
-    times: NDArray[np.float64] | Sequence[float] | None = None,
-    n_monolayers: int = N_MONOLAYERS,
-    monolayer_thickness_a: float = DIP_MONOLAYER_THICKNESS_A,
-) -> GrowthTrajectory:
-    """Compute critical coverages and solve the Trofimov growth trajectory from 9 kinetic parameters."""
-    thetacrit = compute_critical_coverages(a=a, b=b, c=c, d=d, g=g, n_monolayers=n_monolayers)
-    return solve_growth_ode(
-        growth_rates=(g1, g2, g3, g4),
-        thetacrit=thetacrit,
-        times=times,
+        roughness_ml=np.sqrt(np.abs(height_variance)),
         monolayer_thickness_a=monolayer_thickness_a,
     )
 
 
-def sample_random_growth_parameters(
-    n_samples: int,
-    seed: int | None = None,
-) -> NDArray[np.float64]:
-    """Uniformly sample ``(n_samples, 10)`` physical parameter vectors ``[G1..G4, a, b, c, d, g, sld]``."""
+def simulate_growth(
+    params: GrowthParameters,
+    times: ArrayLike | None = None,
+    n_monolayers: int = N_MONOLAYERS,
+    monolayer_thickness_a: float = DIP_MONOLAYER_THICKNESS_A,
+) -> GrowthTrajectory:
+    """Solve the growth model for ``params``; the film SLD does not affect the kinetics."""
+    thetacrit = compute_critical_coverages(params.a, params.b, params.c, params.d, params.g, n_monolayers)
+    return solve_growth_ode(params.growth_rates, thetacrit, times, monolayer_thickness_a)
+
+
+def sample_random_growth_parameters(n_samples: int, seed: SeedLike = None) -> list[GrowthParameters]:
+    """Draw parameter sets uniformly from :data:`~xrr_cnn.constants.SYNTHETIC_PARAMETER_BOUNDS`."""
     rng = np.random.default_rng(seed)
-    cols = [
-        rng.uniform(low, high, size=n_samples)
-        for low, high in SYNTHETIC_PARAMETER_BOUNDS.values()
-    ]
-    return np.column_stack(cols)
+    columns = [rng.uniform(*SYNTHETIC_PARAMETER_BOUNDS[name], size=n_samples) for name in PARAMETER_NAMES]
+    return [GrowthParameters.from_vector(row) for row in np.column_stack(columns)]

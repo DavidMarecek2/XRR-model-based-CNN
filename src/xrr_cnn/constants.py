@@ -19,6 +19,8 @@ MAX_TIME_AU: float = 16.0
 MAX_EXPOSURE_ANGSTROM: float = 265.6
 
 LOG_NORMALIZATION_SPAN: float = 20.0
+# -ln(1e-8): span used to re-normalize reconstructed maps in the shot-noise workflow (Step 8)
+NOISE_MODEL_LOG_SPAN: float = 18.420680743952367
 
 PARAMETER_NAMES: tuple[str, ...] = (
     "G1",
@@ -32,6 +34,8 @@ PARAMETER_NAMES: tuple[str, ...] = (
     "g",
     "sld",
 )
+# The nine parameters that drive the growth kinetics (everything except the film SLD)
+KINETIC_PARAMETER_NAMES: tuple[str, ...] = PARAMETER_NAMES[:-1]
 
 PARAMETER_DISPLAY_LABELS: dict[str, str] = {
     "G1": "G₁ (1st ML rate)",
@@ -72,7 +76,7 @@ class SubstrateConfig:
     silicon_sld_m_inv2: float
 
 
-# Substrate parameters used during synthetic training data generation
+# Substrate parameters used for synthetic training data and the refnx co-refinement
 SYNTHETIC_SUBSTRATE = SubstrateConfig(
     oxide_thickness_a=10.0,
     oxide_roughness_a=2.5,

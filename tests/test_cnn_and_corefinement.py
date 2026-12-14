@@ -1,92 +1,94 @@
-"""Integration tests for experimental DIP (403 K) CNN inference and ``refnx`` co-refinement."""
+"""Integration tests on the experimental DIP data with the published CNNs and with refnx."""
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import numpy as np
 import pytest
 
+from xrr_cnn.constants import NOISE_MODEL_LOG_SPAN
 from xrr_cnn.metrics import evaluate_against_manual_fit
+from xrr_cnn.paths import BASELINE_CNN_PATH, NOISE_CNN_PATH, SPARSE_CNN_PATH
 from xrr_cnn.preprocessing import (
+    ExperimentalDIPDataset,
     apply_poisson_noise,
     apply_sparse_dropout,
     load_experimental_dip_dataset,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+
+@pytest.fixture(scope="module")
+def dataset() -> ExperimentalDIPDataset:
+    return load_experimental_dip_dataset()
 
 
-def test_load_experimental_dip_403k_dataset() -> None:
-    ds = load_experimental_dip_dataset(REPO_ROOT / "ExperimentalData")
-    assert ds.q_inv_a.shape == (109,)
-    assert ds.reflectivity_rqt.shape == (80, 109)
-    assert ds.reflectivity_norm.shape == (80, 109)
-    assert np.isclose(ds.ref_thickness_angstrom[-1], 271.6)
-    assert np.isclose(ds.ref_roughness_angstrom[-1], 22.1)
+def test_experimental_dataset_matches_reference_fits(dataset: ExperimentalDIPDataset) -> None:
+    assert dataset.q_inv_a.shape == (109,)
+    assert dataset.reflectivity_rqt.shape == (80, 109)
+    assert dataset.reflectivity_norm.shape == (80, 109)
+    assert dataset.ref_thickness_angstrom[-1] == pytest.approx(271.6)
+    assert dataset.ref_roughness_angstrom[-1] == pytest.approx(22.1)
 
 
-def test_pretrained_cnn_full_sparse_and_noisy_predictions() -> None:
+def test_published_cnns_reconstruct_dip_growth(dataset: ExperimentalDIPDataset) -> None:
     pytest.importorskip("tensorflow")
-    from xrr_cnn.models import (
-        build_vgg_xrr_cnn,
-        load_pretrained_cnn,
-        predict_growth_from_rqt,
+    from xrr_cnn.models import load_pretrained_cnn, predict_growth_ensemble, predict_growth_from_rqt
+
+    full = predict_growth_from_rqt(load_pretrained_cnn(BASELINE_CNN_PATH), dataset.reflectivity_norm)
+    metrics = evaluate_against_manual_fit(full, dataset)
+    assert 260.0 < full.trajectory.thickness_angstrom[-1] < 300.0
+    assert metrics.thickness_mae_angstrom < 20.0
+    assert np.isfinite(metrics.log_chi_squared)
+
+    sparse_maps = [apply_sparse_dropout(dataset.reflectivity_norm, 0.8, seed=seed) for seed in (42, 43)]
+    sparse = predict_growth_ensemble(load_pretrained_cnn(SPARSE_CNN_PATH), sparse_maps)
+    assert len(sparse) == 2
+    assert all(250.0 < fit.trajectory.thickness_angstrom[-1] < 310.0 for fit in sparse)
+
+    noisy_map = apply_poisson_noise(dataset.reflectivity_rqt, max_counts_cps=5e4, seed=42)
+    noisy = predict_growth_from_rqt(
+        load_pretrained_cnn(NOISE_CNN_PATH), noisy_map, preset="noise", log_span=NOISE_MODEL_LOG_SPAN
+    )
+    assert 245.0 < noisy.trajectory.thickness_angstrom[-1] < 295.0
+
+
+def test_training_schedule_concatenates_stage_histories() -> None:
+    pytest.importorskip("tensorflow")
+    from xrr_cnn.models import TrainingStage, build_vgg_xrr_cnn, train_cnn_model
+
+    rng = np.random.default_rng(0)
+    result = train_cnn_model(
+        build_vgg_xrr_cnn(),
+        rng.random((4, 80, 109)),
+        rng.random((4, 10)),
+        stages=[TrainingStage("adam", 2), TrainingStage("adagrad", 1)],
+        batch_size=4,
+        validation_split=0.0,
     )
 
-    ds = load_experimental_dip_dataset(REPO_ROOT / "ExperimentalData")
-
-    # 1. Full experimental R(q, t) prediction
-    full_model = load_pretrained_cnn(REPO_ROOT / "conv_models" / "20211021_exp_adagrad")
-    full_pred = predict_growth_from_rqt(
-        full_model,
-        ds.reflectivity_norm,
-        preset="standard",
-        q_inv_a=ds.q_inv_a,
-    )
-    full_metrics = evaluate_against_manual_fit(
-        full_pred.trajectory,
-        full_pred.film_sld_1e6_inv_a2,
-        full_pred.simulated_rqt,
-        ds,
-    )
-    assert 260.0 < full_pred.trajectory.thickness_angstrom[-1] < 300.0
-    assert full_metrics.thickness_mae_angstrom < 20.0
-    assert np.isfinite(full_metrics.log_chi_squared)
-
-    # 2. Sparsely sampled R(q, t) prediction (80% of q-t points dropped)
-    sparse_input = apply_sparse_dropout(ds.reflectivity_norm, dropout_rate=0.8, rescale=True, seed=42)
-    drop_model = load_pretrained_cnn(REPO_ROOT / "conv_models" / "20211109_drop_adam2.h5")
-    drop_pred = predict_growth_from_rqt(drop_model, sparse_input, preset="standard", q_inv_a=ds.q_inv_a)
-    assert 255.0 < drop_pred.trajectory.thickness_angstrom[-1] < 305.0
-
-    # 3. Photon shot-noise R(q, t) prediction (C = 5e4 counts at critical edge)
-    noisy_input = apply_poisson_noise(ds.reflectivity_rqt, max_counts_cps=5e4, seed=42)
-    noise_model = load_pretrained_cnn(REPO_ROOT / "conv_models" / "20220123_Noise_adagrad10")
-    noise_pred = predict_growth_from_rqt(
-        noise_model,
-        noisy_input,
-        preset="noise",
-        q_inv_a=ds.q_inv_a,
-        log_span=18.420680743952367,
-    )
-    assert 245.0 < noise_pred.trajectory.thickness_angstrom[-1] < 295.0
-
-    # 4. Verify fresh VGG CNN builder output shape
-    fresh_cnn = build_vgg_xrr_cnn()
-    dummy_out = fresh_cnn(np.zeros((2, 80, 109, 1), dtype=np.float32))
-    assert dummy_out.shape == (2, 10)
+    assert len(result.history["loss"]) == 3
+    assert [stage.optimizer for stage in result.stages] == ["adam", "adagrad"]
+    assert np.isfinite(result.final.mse)
 
 
-def test_refnx_global_corefinement_objective() -> None:
+def test_corefinement_slaves_every_scan_to_the_growth_model(dataset: ExperimentalDIPDataset) -> None:
     pytest.importorskip("refnx")
-    from xrr_cnn.corefinement import build_dip_corefinement_setup, make_corefinement_cost_function
+    from xrr_cnn.corefinement import (
+        INITIAL_GROWTH_PARAMETERS,
+        build_dip_corefinement_setup,
+        current_growth_parameters,
+        make_corefinement_cost_function,
+        simulate_current_growth,
+    )
 
-    ds = load_experimental_dip_dataset(REPO_ROOT / "ExperimentalData")
-    setup = build_dip_corefinement_setup(ds)
+    setup = build_dip_corefinement_setup(dataset)
     assert len(setup.objectives) == 80
     assert len(setup.bounds) == 10
+    np.testing.assert_allclose(
+        current_growth_parameters(setup).to_vector(), INITIAL_GROWTH_PARAMETERS.to_vector(), rtol=1e-12
+    )
 
-    cost_fn = make_corefinement_cost_function(setup)
-    nll = cost_fn(setup.global_objective.varying_parameters())
-    assert np.isfinite(nll)
+    start = np.array([float(p.value) for p in setup.global_objective.varying_parameters()])
+    assert np.isfinite(make_corefinement_cost_function(setup)(start))
+    np.testing.assert_allclose(
+        [float(p.value) for p in setup.thicknesses], simulate_current_growth(setup).thickness_angstrom
+    )

@@ -2,7 +2,6 @@
 numpy>=1.23,<2.0
 scipy>=1.9,<1.14
 matplotlib>=3.6
-tqdm>=4.64
 configobj>=5.0.6
 
 # 2D CNN training and inference (preserves Keras 2 .h5 and SavedModel compatibility)
@@ -19,4 +18,5 @@ ipykernel>=6.0
 nbclient>=0.8
 nbformat>=5.9
 pytest>=7.4
-ruff>=0.4
+ruff>=0.6
+mypy>=1.10
