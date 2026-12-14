@@ -203,8 +203,8 @@ def plot_parameter_parity_grid(y_true: ArrayLike, y_pred: ArrayLike) -> Figure:
 
     fig, axes = plt.subplots(2, 5, figsize=(14.0, 5.6), dpi=120)
     for idx, (ax, name) in enumerate(zip(axes.flat, PARAMETER_NAMES, strict=True)):
-        lower = float(min(truth[:, idx].min(), predicted[:, idx].min()))
-        upper = float(max(truth[:, idx].max(), predicted[:, idx].max()))
+        both = np.concatenate([truth[:, idx], predicted[:, idx]])
+        lower, upper = float(np.min(both)), float(np.max(both))
         ax.plot(truth[:, idx], predicted[:, idx], "o", markersize=4, alpha=0.55)
         ax.plot([lower, upper], [lower, upper], "r--", lw=1.2)
         _style_axes(ax, PARAMETER_DISPLAY_LABELS[name], "Ground truth", "Predicted")
